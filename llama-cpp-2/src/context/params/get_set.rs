@@ -489,27 +489,6 @@ impl LlamaContextParams {
         self.context_params.yarn_orig_ctx
     }
 
-    /// Store the legacy KV cache defragmentation threshold. The backend ignores this value.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use llama_cpp_2::context::params::LlamaContextParams;
-    /// let params = LlamaContextParams::default().with_defrag_thold(0.1);
-    /// assert_eq!(params.defrag_thold(), 0.1);
-    /// ```
-    #[must_use]
-    pub fn with_defrag_thold(mut self, defrag_thold: f32) -> Self {
-        self.defrag_thold = defrag_thold;
-        self
-    }
-
-    /// Get the stored legacy KV cache defragmentation threshold.
-    #[must_use]
-    pub fn defrag_thold(&self) -> f32 {
-        self.defrag_thold
-    }
-
     /// Set the KV cache data type for K
     ///
     /// # Examples
