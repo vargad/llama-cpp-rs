@@ -135,8 +135,11 @@ extern "C" int llama_rs_fit_params(
     uint32_t n_ctx_min,
     const void * extra,
     enum ggml_log_level log_level) {
+    if (!path_model) {
+        return COMMON_PARAMS_FIT_STATUS_ERROR;
+    }
     return static_cast<int>(common_fit_params(
-        path_model,
+        {path_model},
         mparams,
         cparams,
         tensor_split,
@@ -166,14 +169,16 @@ extern "C" llama_rs_status llama_rs_get_device_memory_data(
     try {
         std::vector<ggml_backend_dev_t> devs;
         uint32_t hp_ngl = 0;
+        uint32_t hp_ngl_skip = 0;
         uint32_t hp_n_ctx_train = 0;
         uint32_t hp_n_expert = 0;
         const auto data = common_get_device_memory_data(
-            path_model,
+            {path_model},
             mparams,
             cparams,
             devs,
             hp_ngl,
+            hp_ngl_skip,
             hp_n_ctx_train,
             hp_n_expert,
             log_level);
