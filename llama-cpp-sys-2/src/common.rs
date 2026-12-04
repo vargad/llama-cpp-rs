@@ -67,6 +67,26 @@ extern "C" {
         log_level: ggml_log_level,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_rs_device_memory_data {
+    pub total: i64,
+    pub free: i64,
+    pub model: u64,
+    pub context: u64,
+    pub compute: u64,
+}
+extern "C" {
+    pub fn llama_rs_get_device_memory_data(
+        path_model: *const ::std::os::raw::c_char,
+        mparams: *const llama_model_params,
+        cparams: *const llama_context_params,
+        out: *mut llama_rs_device_memory_data,
+        out_capacity: usize,
+        out_count: *mut usize,
+        log_level: ggml_log_level,
+    ) -> llama_rs_status;
+}
 extern "C" {
     pub fn llama_rs_memory_breakdown_print(ctx: *const llama_context);
 }

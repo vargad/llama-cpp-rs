@@ -300,6 +300,7 @@ impl From<llama_cpp_sys_2::ggml_type> for KvCacheType {
 )]
 pub struct LlamaContextParams {
     pub(crate) context_params: llama_cpp_sys_2::llama_context_params,
+    defrag_thold: f32,
 }
 
 /// SAFETY: we do not currently allow setting or reading the pointers that cause this to not be automatically send or sync.
@@ -317,6 +318,9 @@ unsafe impl Sync for LlamaContextParams {}
 impl Default for LlamaContextParams {
     fn default() -> Self {
         let context_params = unsafe { llama_cpp_sys_2::llama_context_default_params() };
-        Self { context_params }
+        Self {
+            context_params,
+            defrag_thold: -1.0,
+        }
     }
 }
