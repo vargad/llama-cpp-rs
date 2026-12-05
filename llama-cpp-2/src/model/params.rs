@@ -503,10 +503,8 @@ impl LlamaModelParams {
             _ => return Err(FitError::Error),
         }
 
-        // Wire the owned buffers into the raw params.
-        self.params.tensor_split = self.tensor_split.as_ptr();
-        self.params.tensor_buft_overrides = self.buft_overrides.as_ptr();
-
+        // `common_fit_params` points the params at the buffers above only when it changed
+        // the placement; otherwise they stay null, as llama.cpp's defaults.
         Ok(FitResult {
             n_ctx: cparams.context_params.n_ctx,
         })
