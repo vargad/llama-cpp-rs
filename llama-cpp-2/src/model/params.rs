@@ -237,6 +237,8 @@ impl From<LlamaLoadMode> for llama_cpp_sys_2::llama_load_mode {
 pub struct LlamaModelParams {
     pub(crate) params: llama_cpp_sys_2::llama_model_params,
     kv_overrides: Vec<llama_cpp_sys_2::llama_model_kv_override>,
+    /// The patterns `buft_overrides` points into.
+    owned_override_patterns: Vec<std::ffi::CString>,
     buft_overrides: Vec<llama_cpp_sys_2::llama_model_tensor_buft_override>,
     /// Null-terminated, so one slot more than the devices it can name.
     devices: Pin<Box<[llama_cpp_sys_2::ggml_backend_dev_t; LLAMA_CPP_MAX_DEVICES + 1]>>,
@@ -344,37 +346,42 @@ impl LlamaModelParams {
     }
 
     /// Appends a buffer type override to the model parameters, to move layers matching pattern to CPU.
-    /// It must be pinned as this creates a self-referential struct.
+    /// The parameters own a copy of the pattern.
     pub fn add_cpu_buft_override(mut self: Pin<&mut Self>, key: &CStr) {
-        let buft_override = self
+        let buffer = unsafe { llama_cpp_sys_2::ggml_backend_cpu_buffer_type() };
+        let pattern = key.to_owned();
+        // The `CString`'s heap buffer does not move when the vector holding it grows.
+        let pattern_ptr = pattern.as_ptr();
+        self.owned_override_patterns.push(pattern);
+        self.append_buffer_override(pattern_ptr, buffer);
+    }
+
+    /// Writes an override into the list's null terminator and keeps the list terminated.
+    fn append_buffer_override(
+        &mut self,
+        pattern: *const c_char,
+        buffer: llama_cpp_sys_2::ggml_backend_buffer_type_t,
+    ) {
+        // `fit_params` sizes the list to llama.cpp's maximum, so the terminator is not
+        // necessarily the last entry.
+        let index = self
             .buft_overrides
-            .last_mut()
-            .expect("buft_overrides did not have a next allocated");
-
-        assert!(
-            buft_override.pattern.is_null(),
-            "last buft_override was not empty"
-        );
-
-        // There should be some way to do this without iterating over everything.
-        for &c in key.to_bytes_with_nul().iter() {
-            c_char::try_from(c).expect("invalid character in key");
+            .iter()
+            .position(|entry| entry.pattern.is_null())
+            .expect("missing override terminator");
+        self.buft_overrides[index] = llama_cpp_sys_2::llama_model_tensor_buft_override {
+            pattern,
+            buft: buffer,
+        };
+        if index + 1 == self.buft_overrides.len() {
+            // Clear the native pointer before a push that may move the allocation.
+            self.params.tensor_buft_overrides = null();
+            self.buft_overrides
+                .push(llama_cpp_sys_2::llama_model_tensor_buft_override {
+                    pattern: null(),
+                    buft: std::ptr::null_mut(),
+                });
         }
-
-        buft_override.pattern = key.as_ptr();
-        buft_override.buft = unsafe { llama_cpp_sys_2::ggml_backend_cpu_buffer_type() };
-
-        // set to null pointer for panic safety (as push may move the vector, invalidating the pointer)
-        self.params.tensor_buft_overrides = null();
-
-        // push the next one to ensure we maintain the iterator invariant of ending with a 0
-        self.buft_overrides
-            .push(llama_cpp_sys_2::llama_model_tensor_buft_override {
-                pattern: std::ptr::null(),
-                buft: std::ptr::null_mut(),
-            });
-
-        // set the pointer to the (potentially) new vector
         self.params.tensor_buft_overrides = self.buft_overrides.as_ptr();
     }
 
@@ -396,11 +403,8 @@ impl LlamaModelParams {
             .map(|o| {
                 // SAFETY: a non-null `pattern` is a NUL-terminated C string. For fit-produced
                 // overrides it points into process-lifetime function-local `static` storage in
-                // llama.cpp's `common/fit.cpp`, so it is always valid to read here. For overrides set
-                // via `add_cpu_buft_override` the pointer is borrowed from the caller's `&CStr` with
-                // no lifetime tie recorded on the params, so that setter's callers are responsible
-                // for keeping the string alive at least as long as the params; every in-tree caller
-                // passes a `'static` literal. In both cases the string outlives this `&self` borrow.
+                // llama.cpp's `common/fit.cpp`. Overrides added through these parameters point
+                // into `owned_override_patterns`, which lives as long as the parameters.
                 unsafe { CStr::from_ptr(o.pattern) }
                     .to_string_lossy()
                     .into_owned()
@@ -854,6 +858,7 @@ impl Default for LlamaModelParams {
                     val_i64: 0,
                 },
             }],
+            owned_override_patterns: Vec::new(),
             buft_overrides: vec![llama_cpp_sys_2::llama_model_tensor_buft_override {
                 pattern: std::ptr::null(),
                 buft: std::ptr::null_mut(),
@@ -912,6 +917,19 @@ mod tests {
                 "blk\\.0\\.ffn_(up|down|gate)_(ch|)exps".to_owned(),
                 "blk\\.1\\.ffn_(up|down|gate)_(ch|)exps".to_owned(),
             ],
+        );
+    }
+
+    #[test]
+    fn cpu_buft_override_owns_its_pattern() {
+        let mut params = pin!(LlamaModelParams::default());
+        {
+            let pattern = std::ffi::CString::new("blk\\.7\\.").unwrap();
+            params.as_mut().add_cpu_buft_override(&pattern);
+        }
+        assert_eq!(
+            params.tensor_buft_override_patterns(),
+            vec!["blk\\.7\\.".to_owned()]
         );
     }
 
