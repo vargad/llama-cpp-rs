@@ -11,6 +11,7 @@ pub const LLAMA_RS_STATUS_OK: llama_rs_status = 0;
 pub const LLAMA_RS_STATUS_INVALID_ARGUMENT: llama_rs_status = -1;
 pub const LLAMA_RS_STATUS_ALLOCATION_FAILED: llama_rs_status = -2;
 pub const LLAMA_RS_STATUS_EXCEPTION: llama_rs_status = -3;
+pub const LLAMA_RS_STATUS_OVERRIDE_OUTSIDE_MODEL_DEVICES: llama_rs_status = -4;
 pub type llama_rs_status = SignedEnum;
 extern "C" {
     pub fn llama_rs_json_schema_to_grammar(
@@ -75,6 +76,7 @@ pub struct llama_rs_device_memory_data {
     pub model: u64,
     pub context: u64,
     pub compute: u64,
+    pub device_index: i32,
 }
 extern "C" {
     pub fn llama_rs_get_device_memory_data(
@@ -82,6 +84,16 @@ extern "C" {
         mparams: *const llama_model_params,
         cparams: *const llama_context_params,
         out: *mut llama_rs_device_memory_data,
+        out_capacity: usize,
+        out_count: *mut usize,
+        log_level: ggml_log_level,
+    ) -> llama_rs_status;
+}
+extern "C" {
+    pub fn llama_rs_model_devices(
+        path_model: *const ::std::os::raw::c_char,
+        mparams: *const llama_model_params,
+        out: *mut i32,
         out_capacity: usize,
         out_count: *mut usize,
         log_level: ggml_log_level,

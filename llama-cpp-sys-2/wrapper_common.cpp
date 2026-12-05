@@ -1,9 +1,11 @@
 #include "wrapper_common.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <stdint.h>
 #include <vector>
@@ -14,6 +16,7 @@
 #include "llama.cpp/common/json-schema-to-grammar.h"
 #include "llama.cpp/common/speculative.h"
 #include "llama.cpp/include/llama.h"
+#include "llama.cpp/src/llama-ext.h"
 #include "wrapper_utils.h"
 
 extern "C" llama_rs_status llama_rs_json_schema_to_grammar(
@@ -150,6 +153,75 @@ extern "C" int llama_rs_fit_params(
         log_level));
 }
 
+namespace {
+
+// Index of `dev` in ggml's device registry, or -1.
+int32_t llama_rs_registry_index(ggml_backend_dev_t dev) {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        if (ggml_backend_dev_get(i) == dev) {
+            return static_cast<int32_t>(i);
+        }
+    }
+    return -1;
+}
+
+// The devices of the tensor overrides' non-host buffers.
+std::vector<ggml_backend_dev_t> llama_rs_override_devices(const llama_model_params * mparams) {
+    std::vector<ggml_backend_dev_t> devs;
+    for (const auto * entry = mparams->tensor_buft_overrides; entry && entry->pattern; ++entry) {
+        if (entry->buft && !ggml_backend_buft_is_host(entry->buft)) {
+            devs.push_back(ggml_backend_buft_get_device(entry->buft));
+        }
+    }
+    return devs;
+}
+
+// The devices llama.cpp selects for the model. Device selection happens before any weights
+// are read, so a vocabulary-only load suffices. Throws when the model cannot be loaded.
+std::vector<ggml_backend_dev_t> llama_rs_select_devices(
+    const char * path_model,
+    const llama_model_params * mparams) {
+    llama_model_params params = *mparams;
+    params.vocab_only = true;
+    params.no_alloc = true;
+    params.load_mode = LLAMA_LOAD_MODE_NONE;
+    params.tensor_buft_overrides = nullptr;
+    params.progress_callback = nullptr;
+    params.progress_callback_user_data = nullptr;
+    llama_model * model = llama_model_load_from_file(path_model, params);
+    if (!model) {
+        throw std::runtime_error("failed to load model");
+    }
+    std::vector<ggml_backend_dev_t> devs;
+    for (int i = 0; i < llama_model_n_devices(model); ++i) {
+        devs.push_back(llama_model_get_device(model, i));
+    }
+    llama_model_free(model);
+    return devs;
+}
+
+// RAII: send llama logs below min_level to the debug level (as common/fit.cpp does).
+struct llama_rs_log_scope {
+    explicit llama_rs_log_scope(ggml_log_level min_level) : min_level(min_level) {
+        llama_log_get(&callback, &user_data);
+        llama_log_set([](ggml_log_level level, const char * text, void * data) {
+            const auto * self = static_cast<const llama_rs_log_scope *>(data);
+            self->callback(level >= self->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, self->user_data);
+        }, this);
+    }
+    ~llama_rs_log_scope() {
+        llama_log_set(callback, user_data);
+    }
+    llama_rs_log_scope(const llama_rs_log_scope &) = delete;
+    llama_rs_log_scope & operator=(const llama_rs_log_scope &) = delete;
+
+    ggml_log_callback callback;
+    void * user_data;
+    ggml_log_level min_level;
+};
+
+} // namespace
+
 extern "C" llama_rs_status llama_rs_get_device_memory_data(
     const char * path_model,
     const struct llama_model_params * mparams,
@@ -167,6 +239,19 @@ extern "C" llama_rs_status llama_rs_get_device_memory_data(
     void * original_log_user_data;
     llama_log_get(&original_log_callback, &original_log_user_data);
     try {
+        // Checked before the dry run: building its graph with weights on a device the model
+        // does not use aborts the process (ggml-backend's "cannot run the operation").
+        const auto override_devs = llama_rs_override_devices(mparams);
+        if (!override_devs.empty()) {
+            llama_rs_log_scope log_scope(log_level);
+            const auto model_devs = llama_rs_select_devices(path_model, mparams);
+            for (const auto dev : override_devs) {
+                if (std::find(model_devs.begin(), model_devs.end(), dev) == model_devs.end()) {
+                    return LLAMA_RS_STATUS_OVERRIDE_OUTSIDE_MODEL_DEVICES;
+                }
+            }
+        }
+
         std::vector<ggml_backend_dev_t> devs;
         uint32_t hp_ngl = 0;
         uint32_t hp_ngl_skip = 0;
@@ -195,12 +280,43 @@ extern "C" llama_rs_status llama_rs_get_device_memory_data(
                 static_cast<uint64_t>(data[i].model),
                 static_cast<uint64_t>(data[i].context),
                 static_cast<uint64_t>(data[i].compute),
+                // The last entry is the host; the others follow the model's devices.
+                i < devs.size() ? llama_rs_registry_index(devs[i]) : -1,
             };
         }
         *out_count = data.size();
         return LLAMA_RS_STATUS_OK;
     } catch (...) {
         llama_log_set(original_log_callback, original_log_user_data);
+        return LLAMA_RS_STATUS_EXCEPTION;
+    }
+}
+
+extern "C" llama_rs_status llama_rs_model_devices(
+    const char * path_model,
+    const struct llama_model_params * mparams,
+    int32_t * out,
+    size_t out_capacity,
+    size_t * out_count,
+    enum ggml_log_level log_level) {
+    if (!path_model || !mparams || !out || !out_count) {
+        return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+    }
+
+    *out_count = 0;
+    try {
+        llama_rs_log_scope log_scope(log_level);
+        const auto devs = llama_rs_select_devices(path_model, mparams);
+        if (devs.size() > out_capacity) {
+            *out_count = devs.size();
+            return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+        }
+        for (size_t i = 0; i < devs.size(); ++i) {
+            out[i] = llama_rs_registry_index(devs[i]);
+        }
+        *out_count = devs.size();
+        return LLAMA_RS_STATUS_OK;
+    } catch (...) {
         return LLAMA_RS_STATUS_EXCEPTION;
     }
 }

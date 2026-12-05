@@ -49,6 +49,9 @@ pub struct DeviceMemoryData {
     pub context: u64,
     /// Memory required for temporary compute buffers.
     pub compute: u64,
+    /// The device's index in ggml's device registry (as `with_devices` takes it), or `None` for
+    /// the host entry and for a device outside the registry (a tensor-parallel meta device).
+    pub device_index: Option<usize>,
 }
 
 /// A tensor override named a buffer type no registered device provides.
@@ -66,6 +69,22 @@ pub enum DeviceMemoryDataError {
     /// The native estimator failed while loading model metadata or creating the dry-run context.
     #[error("failed to estimate device memory usage")]
     EstimationFailed,
+    /// A tensor override places weights in a non-host buffer of a device the model does not
+    /// use. The estimate counts only the model's devices, so it would leave those weights out.
+    #[error("a tensor override uses a device outside the model's devices")]
+    OverrideOutsideModelDevices,
+}
+
+/// Error returned by [`LlamaModelParams::model_devices`].
+#[cfg(feature = "common")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ModelDevicesError {
+    /// The model path contained a NUL byte, or llama.cpp reported more devices than supported.
+    #[error("invalid argument or insufficient output capacity for the model's devices")]
+    InvalidArgument,
+    /// llama.cpp could not load the model's vocabulary.
+    #[error("failed to load the model to select its devices")]
+    LoadFailed,
 }
 
 #[allow(clippy::cast_possible_wrap)]
@@ -600,7 +619,8 @@ impl LlamaModelParams {
     /// # Errors
     ///
     /// Returns an error if the model metadata cannot be loaded, the dry-run context cannot be
-    /// created, or llama.cpp reports more devices than its advertised maximum.
+    /// created, llama.cpp reports more devices than its advertised maximum, or a tensor override
+    /// uses a device outside the model's devices.
     pub fn device_memory_data(
         &self,
         _: &LlamaBackend,
@@ -616,6 +636,7 @@ impl LlamaModelParams {
                 model: 0,
                 context: 0,
                 compute: 0,
+                device_index: -1,
             };
             capacity
         ];
@@ -636,6 +657,9 @@ impl LlamaModelParams {
         if status == llama_cpp_sys_2::LLAMA_RS_STATUS_INVALID_ARGUMENT {
             return Err(DeviceMemoryDataError::InvalidArgument);
         }
+        if status == llama_cpp_sys_2::LLAMA_RS_STATUS_OVERRIDE_OUTSIDE_MODEL_DEVICES {
+            return Err(DeviceMemoryDataError::OverrideOutsideModelDevices);
+        }
         if status != llama_cpp_sys_2::LLAMA_RS_STATUS_OK {
             return Err(DeviceMemoryDataError::EstimationFailed);
         }
@@ -652,7 +676,54 @@ impl LlamaModelParams {
                 model: data.model,
                 context: data.context,
                 compute: data.compute,
+                device_index: usize::try_from(data.device_index).ok(),
             })
+            .collect())
+    }
+
+    /// The devices llama.cpp selects for the model with these parameters, as indices in ggml's
+    /// device registry, in the model's device order: the order of
+    /// [`device_memory_data`](Self::device_memory_data)'s entries and of
+    /// [`fit_params`](Self::fit_params)' margins. `None` marks a device outside the registry (a
+    /// tensor-parallel meta device). Empty when the model stays on the CPU.
+    ///
+    /// Loads only the vocabulary, which is much cheaper than a memory estimate.
+    ///
+    /// # Thread safety
+    ///
+    /// Not thread safe: it temporarily changes the global llama logger.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if llama.cpp cannot load the model's vocabulary.
+    pub fn model_devices(
+        &self,
+        _: &LlamaBackend,
+        model_path: &CStr,
+        log_level: llama_cpp_sys_2::ggml_log_level,
+    ) -> Result<Vec<Option<usize>>, ModelDevicesError> {
+        let mut raw = vec![-1_i32; unsafe { llama_cpp_sys_2::llama_max_devices() }];
+        let mut count = 0;
+        let status = unsafe {
+            llama_cpp_sys_2::llama_rs_model_devices(
+                model_path.as_ptr(),
+                &raw const self.params,
+                raw.as_mut_ptr(),
+                raw.len(),
+                &raw mut count,
+                log_level,
+            )
+        };
+        if status == llama_cpp_sys_2::LLAMA_RS_STATUS_INVALID_ARGUMENT || count > raw.len() {
+            return Err(ModelDevicesError::InvalidArgument);
+        }
+        if status != llama_cpp_sys_2::LLAMA_RS_STATUS_OK {
+            return Err(ModelDevicesError::LoadFailed);
+        }
+        raw.truncate(count);
+        Ok(raw
+            .into_iter()
+            .map(|index| usize::try_from(index).ok())
             .collect())
     }
 }

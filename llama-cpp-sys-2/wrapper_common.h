@@ -66,15 +66,34 @@ struct llama_rs_device_memory_data {
     uint64_t model;
     uint64_t context;
     uint64_t compute;
+    // Index in ggml's device registry (ggml_backend_dev_get), or -1 for the host entry and
+    // for devices outside the registry (a tensor-parallel meta device).
+    int32_t  device_index;
 };
 
 // Writes one entry per model device followed by the host/CPU entry.
 // `out` must have room for at least llama_max_devices() + 1 entries.
+// The estimate only counts the model's devices and the host, and llama.cpp aborts building a
+// graph with weights on another device, so a tensor override placing weights in a non-host
+// buffer of any other device returns LLAMA_RS_STATUS_OVERRIDE_OUTSIDE_MODEL_DEVICES. That
+// check costs a vocabulary-only load, made only when such an override is set.
 llama_rs_status llama_rs_get_device_memory_data(
     const char * path_model,
     const struct llama_model_params * mparams,
     const struct llama_context_params * cparams,
     struct llama_rs_device_memory_data * out,
+    size_t out_capacity,
+    size_t * out_count,
+    enum ggml_log_level log_level);
+
+// Writes the ggml device registry indices of the devices llama.cpp selects for the model
+// with these parameters, in the model's device order (the order of the estimate's entries
+// and of fit margins); -1 for a device outside the registry. Loads only the vocabulary.
+// `out` must have room for at least llama_max_devices() entries.
+llama_rs_status llama_rs_model_devices(
+    const char * path_model,
+    const struct llama_model_params * mparams,
+    int32_t * out,
     size_t out_capacity,
     size_t * out_count,
     enum ggml_log_level log_level);
