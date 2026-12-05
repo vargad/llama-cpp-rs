@@ -238,7 +238,8 @@ pub struct LlamaModelParams {
     pub(crate) params: llama_cpp_sys_2::llama_model_params,
     kv_overrides: Vec<llama_cpp_sys_2::llama_model_kv_override>,
     buft_overrides: Vec<llama_cpp_sys_2::llama_model_tensor_buft_override>,
-    devices: Pin<Box<[llama_cpp_sys_2::ggml_backend_dev_t; LLAMA_CPP_MAX_DEVICES]>>,
+    /// Null-terminated, so one slot more than the devices it can name.
+    devices: Pin<Box<[llama_cpp_sys_2::ggml_backend_dev_t; LLAMA_CPP_MAX_DEVICES + 1]>>,
     tensor_split: Vec<f32>,
     progress_callback: Option<Box<dyn FnMut(f32) -> bool>>,
 }
@@ -735,7 +736,9 @@ impl LlamaModelParams {
     ///
     /// The maximum number of devices is 16.
     ///
-    /// You don't need to specify CPU or ACCEL devices.
+    /// You don't need to specify CPU or ACCEL devices. An empty list selects no devices, so
+    /// the model stays on the CPU (llama.cpp's `--device none`); leave `devices` unset for
+    /// llama.cpp's own device selection.
     ///
     /// # Errors
     /// Returns `LlamaCppError::BackendDeviceNotFound` if any device index is invalid.
@@ -755,11 +758,8 @@ impl LlamaModelParams {
             let backend_dev = unsafe { llama_cpp_sys_2::ggml_backend_dev_get(dev) };
             self.devices[i] = backend_dev;
         }
-        if self.devices.is_empty() {
-            self.params.devices = std::ptr::null_mut();
-        } else {
-            self.params.devices = self.devices.as_mut_ptr();
-        }
+        // The slot after the last device stays null and terminates the list.
+        self.params.devices = self.devices.as_mut_ptr();
         Ok(self)
     }
 
@@ -858,7 +858,7 @@ impl Default for LlamaModelParams {
                 pattern: std::ptr::null(),
                 buft: std::ptr::null_mut(),
             }],
-            devices: Box::pin([std::ptr::null_mut(); 16]),
+            devices: Box::pin([std::ptr::null_mut(); LLAMA_CPP_MAX_DEVICES + 1]),
             tensor_split: Vec::new(),
             progress_callback: None,
         }
@@ -958,6 +958,17 @@ mod tests {
         assert!(LlamaModelParams::default()
             .with_tensor_split(&too_many)
             .is_err());
+    }
+
+    #[test]
+    fn an_empty_device_list_is_a_terminated_list_not_the_default_selection() {
+        let params = LlamaModelParams::default();
+        assert!(params.params.devices.is_null());
+        let params = params.with_devices(&[]).expect("no devices is valid");
+        assert!(!params.params.devices.is_null());
+        // SAFETY: `with_devices` points `devices` at the params' own pinned array.
+        assert!(unsafe { *params.params.devices }.is_null());
+        assert!(params.devices().is_empty());
     }
 
     #[test]
