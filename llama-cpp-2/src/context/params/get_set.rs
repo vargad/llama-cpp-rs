@@ -145,6 +145,45 @@ impl LlamaContextParams {
         self.context_params.n_rs_seq
     }
 
+    /// Set the device cache size in bytes for the experts of a
+    /// mixture-of-experts model kept in host memory, split among the devices
+    /// like the layers; 0 disables it. Experimental upstream
+    /// (`--moe-cache-mib`).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use llama_cpp_2::context::params::LlamaContextParams;
+    /// let params = LlamaContextParams::default().with_moe_cache_size(256 << 20);
+    /// assert_eq!(params.moe_cache_size(), 256 << 20);
+    /// ```
+    #[must_use]
+    pub fn with_moe_cache_size(mut self, moe_cache_size: usize) -> Self {
+        self.context_params.moe_cache_size = moe_cache_size;
+        self
+    }
+
+    /// Get the expert device cache size in bytes (0 = disabled).
+    #[must_use]
+    pub fn moe_cache_size(&self) -> usize {
+        self.context_params.moe_cache_size
+    }
+
+    /// Set the share (0 to 1) of expert cache misses computed on the CPU from the
+    /// host experts instead of uploaded once the cache is full; 0 uploads all.
+    /// Experimental upstream.
+    #[must_use]
+    pub fn with_moe_cache_cpu_share(mut self, moe_cache_cpu_share: f32) -> Self {
+        self.context_params.moe_cache_cpu_share = moe_cache_cpu_share;
+        self
+    }
+
+    /// Get the share of expert cache misses computed on the CPU.
+    #[must_use]
+    pub fn moe_cache_cpu_share(&self) -> f32 {
+        self.context_params.moe_cache_cpu_share
+    }
+
     /// Set the llama.cpp context type.
     #[must_use]
     pub fn with_context_type(mut self, context_type: LlamaContextType) -> Self {
