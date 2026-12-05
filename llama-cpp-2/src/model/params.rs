@@ -51,6 +51,11 @@ pub struct DeviceMemoryData {
     pub compute: u64,
 }
 
+/// A tensor override named a buffer type no registered device provides.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown tensor buffer type {0:?}")]
+pub struct UnknownBufferTypeError(pub String);
+
 /// Error returned by [`LlamaModelParams::device_memory_data`].
 #[cfg(feature = "common")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -232,6 +237,23 @@ impl From<LlamaLoadMode> for llama_cpp_sys_2::llama_load_mode {
     }
 }
 
+/// Each registered device's default buffer type with its name. ggml's device registry owns
+/// both for the life of the process.
+fn tensor_buffer_types(
+) -> impl Iterator<Item = (&'static CStr, llama_cpp_sys_2::ggml_backend_buffer_type_t)> {
+    (0..unsafe { llama_cpp_sys_2::ggml_backend_dev_count() }).filter_map(|index| unsafe {
+        let device = llama_cpp_sys_2::ggml_backend_dev_get(index);
+        let buffer = llama_cpp_sys_2::ggml_backend_dev_buffer_type(device);
+        if buffer.is_null() {
+            return None;
+        }
+        Some((
+            CStr::from_ptr(llama_cpp_sys_2::ggml_backend_buft_name(buffer)),
+            buffer,
+        ))
+    })
+}
+
 /// A safe wrapper around `llama_model_params`.
 #[allow(clippy::module_name_repetitions)]
 pub struct LlamaModelParams {
@@ -340,6 +362,60 @@ impl LlamaModelParams {
 }
 
 impl LlamaModelParams {
+    /// The buffer type names a tensor override can use: each registered device's default
+    /// buffer type, as llama.cpp's `--override-tensor` accepts them (for example `CPU`,
+    /// `Vulkan0`).
+    #[must_use]
+    pub fn tensor_buffer_type_names() -> Vec<String> {
+        tensor_buffer_types()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Appends an override that places tensors matching `pattern` in the buffer type named
+    /// `buffer_name` (see [`tensor_buffer_type_names`](Self::tensor_buffer_type_names)).
+    /// Overrides are matched in order; the first match wins. The parameters own a copy of the
+    /// pattern.
+    ///
+    /// # Errors
+    /// Returns [`UnknownBufferTypeError`] when no registered device provides `buffer_name`.
+    pub fn add_tensor_buffer_override(
+        mut self: Pin<&mut Self>,
+        pattern: &CStr,
+        buffer_name: &str,
+    ) -> Result<(), UnknownBufferTypeError> {
+        let buffer = tensor_buffer_types()
+            .find_map(|(name, buffer)| {
+                (name.to_bytes() == buffer_name.as_bytes()).then_some(buffer)
+            })
+            .ok_or_else(|| UnknownBufferTypeError(buffer_name.to_owned()))?;
+        let pattern = pattern.to_owned();
+        let pattern_ptr = pattern.as_ptr();
+        self.owned_override_patterns.push(pattern);
+        self.append_buffer_override(pattern_ptr, buffer);
+        Ok(())
+    }
+
+    /// Each override's tensor pattern and buffer type name, in order.
+    #[must_use]
+    pub fn tensor_buffer_overrides(&self) -> Vec<(String, String)> {
+        self.buft_overrides
+            .iter()
+            .take_while(|entry| !entry.pattern.is_null())
+            .map(|entry| {
+                // SAFETY: see `tensor_buft_override_patterns`; buffer type names are owned by
+                // ggml's device registry for the life of the process.
+                let pattern = unsafe { CStr::from_ptr(entry.pattern) };
+                let buffer =
+                    unsafe { CStr::from_ptr(llama_cpp_sys_2::ggml_backend_buft_name(entry.buft)) };
+                (
+                    pattern.to_string_lossy().into_owned(),
+                    buffer.to_string_lossy().into_owned(),
+                )
+            })
+            .collect()
+    }
+
     /// Adds buffer type overides to move all mixture-of-experts layers to CPU.
     pub fn add_cpu_moe_override(self: Pin<&mut Self>) {
         self.add_cpu_buft_override(c"\\.ffn_(up|down|gate)_(ch|)exps");
@@ -656,6 +732,18 @@ impl LlamaModelParams {
         self
     }
 
+    /// Offloads all layers, explicitly.
+    ///
+    /// llama.cpp offloads all layers for any negative count, so this loads like the default
+    /// (`-1`). The difference is for [`fit_params`](Self::fit_params), which only places layers
+    /// when the count is still the default and refuses to override this one (`-ngl all` against
+    /// `-ngl auto`).
+    #[must_use]
+    pub fn with_all_gpu_layers(mut self) -> Self {
+        self.params.n_gpu_layers = -2;
+        self
+    }
+
     /// sets the main GPU
     ///
     /// To enable this option, you must set `split_mode` to `LlamaSplitMode::None` to enable single GPU mode.
@@ -929,6 +1017,37 @@ mod tests {
             params.tensor_buft_override_patterns(),
             vec!["blk\\.7\\.".to_owned()]
         );
+    }
+
+    #[test]
+    fn named_buffer_overrides_follow_cpu_overrides_in_order() {
+        let mut params = pin!(LlamaModelParams::default());
+        params.as_mut().add_cpu_buft_override(c"^output\\.weight$");
+        params
+            .as_mut()
+            .add_tensor_buffer_override(c"^token_embd\\.weight$", "CPU")
+            .expect("the CPU device is always registered");
+        assert_eq!(
+            params.tensor_buffer_overrides(),
+            vec![
+                ("^output\\.weight$".to_owned(), "CPU".to_owned()),
+                ("^token_embd\\.weight$".to_owned(), "CPU".to_owned()),
+            ]
+        );
+        assert!(LlamaModelParams::tensor_buffer_type_names().contains(&"CPU".to_owned()));
+        assert_eq!(
+            params
+                .as_mut()
+                .add_tensor_buffer_override(c"x", "NoSuchBuffer"),
+            Err(super::UnknownBufferTypeError("NoSuchBuffer".to_owned()))
+        );
+    }
+
+    #[test]
+    fn all_gpu_layers_is_explicit() {
+        let params = LlamaModelParams::default();
+        assert_eq!(params.n_gpu_layers(), -1);
+        assert_eq!(params.with_all_gpu_layers().n_gpu_layers(), -2);
     }
 
     #[test]
