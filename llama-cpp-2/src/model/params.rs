@@ -175,14 +175,60 @@ impl Default for LlamaSplitMode {
 /// `llama_cpp_2::max_devices()`.
 pub const LLAMA_CPP_MAX_DEVICES: usize = 16;
 
-/// Combines the two independent `use_mmap`/`use_mlock` flags this crate's public
-/// API exposes into the single `load_mode` enum llama.cpp now stores them as.
-fn load_mode_from_flags(use_mmap: bool, use_mlock: bool) -> llama_cpp_sys_2::llama_load_mode {
-    match (use_mmap, use_mlock) {
-        (false, false) => llama_cpp_sys_2::LLAMA_LOAD_MODE_NONE,
-        (true, false) => llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP,
-        (false, true) => llama_cpp_sys_2::LLAMA_LOAD_MODE_MLOCK,
-        (true, true) => llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK,
+/// How llama.cpp loads the model weights (`enum llama_load_mode`).
+///
+/// Replaces the former independent `use_mmap`/`use_mlock` flags
+/// (`args: refactor mlock/mmap/directio into load-mode`, #20834).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LlamaLoadMode {
+    /// Let llama.cpp pick based on device capabilities (usually mmap).
+    #[default]
+    Auto,
+    /// Read the weights into memory, no mmap or mlock.
+    None,
+    /// Memory-map the model file.
+    Mmap,
+    /// Read the weights and lock them in RAM.
+    Mlock,
+    /// Memory-map the model file and lock it in RAM.
+    MmapMlock,
+    /// Use direct I/O if available.
+    DirectIo,
+}
+
+/// An error that occurs when an unknown load mode is encountered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlamaLoadModeParseError(pub i32);
+
+impl TryFrom<llama_cpp_sys_2::llama_load_mode> for LlamaLoadMode {
+    type Error = LlamaLoadModeParseError;
+
+    fn try_from(value: llama_cpp_sys_2::llama_load_mode) -> Result<Self, Self::Error> {
+        match value {
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_AUTO => Ok(Self::Auto),
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_NONE => Ok(Self::None),
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP => Ok(Self::Mmap),
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_MLOCK => Ok(Self::Mlock),
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK => Ok(Self::MmapMlock),
+            llama_cpp_sys_2::LLAMA_LOAD_MODE_DIRECT_IO => Ok(Self::DirectIo),
+            #[allow(clippy::useless_conversion)]
+            other => Err(LlamaLoadModeParseError(
+                i32::try_from(other).unwrap_or(i32::MAX),
+            )),
+        }
+    }
+}
+
+impl From<LlamaLoadMode> for llama_cpp_sys_2::llama_load_mode {
+    fn from(value: LlamaLoadMode) -> Self {
+        match value {
+            LlamaLoadMode::Auto => llama_cpp_sys_2::LLAMA_LOAD_MODE_AUTO,
+            LlamaLoadMode::None => llama_cpp_sys_2::LLAMA_LOAD_MODE_NONE,
+            LlamaLoadMode::Mmap => llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP,
+            LlamaLoadMode::Mlock => llama_cpp_sys_2::LLAMA_LOAD_MODE_MLOCK,
+            LlamaLoadMode::MmapMlock => llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK,
+            LlamaLoadMode::DirectIo => llama_cpp_sys_2::LLAMA_LOAD_MODE_DIRECT_IO,
+        }
     }
 }
 
@@ -203,8 +249,7 @@ impl Debug for LlamaModelParams {
             .field("n_gpu_layers", &self.params.n_gpu_layers)
             .field("main_gpu", &self.params.main_gpu)
             .field("vocab_only", &self.params.vocab_only)
-            .field("use_mmap", &self.use_mmap())
-            .field("use_mlock", &self.use_mlock())
+            .field("load_mode", &self.load_mode())
             .field("split_mode", &self.split_mode())
             .field("devices", &self.devices)
             .field("kv_overrides", &"vec of kv_overrides")
@@ -552,32 +597,12 @@ impl LlamaModelParams {
         self.params.vocab_only
     }
 
-    /// use mmap if possible
+    /// How the model weights are loaded.
     ///
-    /// `use_mmap`/`use_mlock` were replaced by a single `load_mode` enum
-    /// (`args: refactor mlock/mmap/directio into load-mode`, #20834); this
-    /// getter decodes the combined mode back into the two independent flags
-    /// this crate's public API still exposes.
-    #[must_use]
-    pub fn use_mmap(&self) -> bool {
-        // `LLAMA_LOAD_MODE_AUTO` generally translates to `use_mmap`.
-        // FIXME(madsmtm): Change this API to expose the load mode directly,
-        // instead of making it two methods.
-        matches!(
-            self.params.load_mode,
-            llama_cpp_sys_2::LLAMA_LOAD_MODE_AUTO
-                | llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP
-                | llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK
-        )
-    }
-
-    /// force system to keep model in RAM
-    #[must_use]
-    pub fn use_mlock(&self) -> bool {
-        matches!(
-            self.params.load_mode,
-            llama_cpp_sys_2::LLAMA_LOAD_MODE_MLOCK | llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK
-        )
+    /// # Errors
+    /// Returns `LlamaLoadModeParseError` if llama.cpp stored an unknown mode.
+    pub fn load_mode(&self) -> Result<LlamaLoadMode, LlamaLoadModeParseError> {
+        LlamaLoadMode::try_from(self.params.load_mode)
     }
 
     /// get the split mode
@@ -644,17 +669,18 @@ impl LlamaModelParams {
         self
     }
 
-    /// sets `use_mmap`
+    /// Sets how the model weights are loaded.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use llama_cpp_2::model::params::{LlamaLoadMode, LlamaModelParams};
+    /// let params = LlamaModelParams::default().with_load_mode(LlamaLoadMode::MmapMlock);
+    /// assert_eq!(params.load_mode(), Ok(LlamaLoadMode::MmapMlock));
+    /// ```
     #[must_use]
-    pub fn with_use_mmap(mut self, use_mmap: bool) -> Self {
-        self.params.load_mode = load_mode_from_flags(use_mmap, self.use_mlock());
-        self
-    }
-
-    /// sets `use_mlock`
-    #[must_use]
-    pub fn with_use_mlock(mut self, use_mlock: bool) -> Self {
-        self.params.load_mode = load_mode_from_flags(self.use_mmap(), use_mlock);
+    pub fn with_load_mode(mut self, load_mode: LlamaLoadMode) -> Self {
+        self.params.load_mode = load_mode.into();
         self
     }
 
@@ -741,12 +767,19 @@ impl LlamaModelParams {
     ///
     /// If this parameter is true, don't allocate memory for the tensor data
     ///
-    /// You can't use `no_alloc` with `use_mmap`, so this also sets `use_mmap` to false.
+    /// You can't use `no_alloc` with mmap, so this also drops mmap from the
+    /// load mode (`Auto`/`Mmap` become `None`, `MmapMlock` becomes `Mlock`).
     #[must_use]
     pub fn with_no_alloc(mut self, no_alloc: bool) -> Self {
         self.params.no_alloc = no_alloc;
         if no_alloc {
-            self = self.with_use_mmap(false);
+            let load_mode = match self.load_mode() {
+                Ok(LlamaLoadMode::Auto | LlamaLoadMode::Mmap) => LlamaLoadMode::None,
+                Ok(LlamaLoadMode::MmapMlock) => LlamaLoadMode::Mlock,
+                Ok(other) => other,
+                Err(_) => LlamaLoadMode::None,
+            };
+            self = self.with_load_mode(load_mode);
         }
         self
     }
@@ -801,8 +834,8 @@ impl LlamaModelParams {
 /// assert_eq!(params.n_gpu_layers(), -1, "n_gpu_layers should be -1");
 /// assert_eq!(params.main_gpu(), 0, "main_gpu should be 0");
 /// assert_eq!(params.vocab_only(), false, "vocab_only should be false");
-/// assert_eq!(params.use_mmap(), true, "use_mmap should be true");
-/// assert_eq!(params.use_mlock(), false, "use_mlock should be false");
+/// use llama_cpp_2::model::params::LlamaLoadMode;
+/// assert_eq!(params.load_mode(), Ok(LlamaLoadMode::Auto), "load_mode should be AUTO");
 /// assert_eq!(params.split_mode(), Ok(LlamaSplitMode::Layer), "split_mode should be LAYER");
 /// assert_eq!(params.devices().len(), 0, "devices should be empty");
 /// assert_eq!(params.no_alloc(), false, "no_alloc should be false");
